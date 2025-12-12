@@ -1,0 +1,150 @@
+/*
+dup :: FlexiCast(   CLIENT 10.20.10.102,
+CLIENT 10.20.11.102)
+*/
+
+/*
+FlexiCast proxy for 2 clients and 2 ports.
+It is not necessary that each clients has a dedicated port. Routing is decoupled from clients.
+
+When changeing the config for real devices, look for TODO
+*/
+
+define($print true); //Print all in packets
+define($multicast 1);
+
+//TODO : set the source IF name
+//define($srcif enp65s0f0); //Device for source
+define($srcif 0000:41:00.1);
+define($srcifip 10.10.2.1);
+//define($dstif enp65s0f1);
+define($dstif 0000:41:00.0);
+define($dstifip 10.20.0.1);
+define($proxyip 10.10.2.1);
+define($proxyport 4433);
+define($nb_clients 1)
+
+
+// q :: Queue -> ToDevice($srcif);
+//fdsource :: FromDevice($srcif, SNIFFER false, PROMISC false);
+
+q :: Print("TO SOURCE", -1, ACTIVE $print) ->  td :: ToDPDKDevice($srcif, NDESC 2048, VERBOSE 99);
+fdsource:: FromDPDKDevice($srcif);
+
+//TODO : Set the route to each client ports
+router :: LinearIPLookup(
+                      $proxyip/32 2,
+                      10.20.0.0/16 1,
+                      10.10.2.0/24 0,
+                      );
+
+fdsource
+    -> Print("FROM SERVER", ACTIVE $print)
+    -> c :: Classifier(12/0806 20/0001, 12/0806 20/0002, 12/0800, -);
+
+
+a :: ARPQuerier($srcifip, MACDEV fdsource, CACHE true);
+a -> q;
+
+    c[0] -> ARPResponder($srcifip/24 fdsource) -> q;
+    c[1] -> [1]a;
+
+
+c[3] -> Print("Unknown protocol from $source", ACTIVE $print) -> Discard;
+c[2]
+    -> avgfc :: AverageCounterIMP()
+    -> Strip(14)
+    -> CheckIPHeader(CHECKSUM false)
+    -> IPPrint("IN-server", ACTIVE $print)
+    -> router;
+
+elementclass OutIO { $dev, $ip |
+    //fd :: FromDevice($dev, SNIFFER false, PROMISC false)
+    fd:: FromDPDKDevice($dev, VERBOSE 99)
+    -> Print("IN from client", 128, ACTIVE $print)
+
+    -> c :: Classifier(12/0806 20/0001, 12/0806 20/0002, 12/0800, -);
+
+    //q :: Queue -> Print("OUT client", ACTIVE $print) -> ToDevice($dev);
+    q :: Print("OUT client", -1, ACTIVE $print) -> td :: ToDPDKDevice($dev, NDESC 16384, VERBOSE 99); //8192);
+    a :: ARPQuerier($ip, MACDEV fd, CACHE true);
+
+    c[0] -> ARPResponder($ip/24 fd) -> q;
+    c[1] -> [1]a;
+    c[2]
+         -> Strip(14) 
+         -> CheckIPHeader(CHECKSUM false)
+         -> IPPrint("IP from client", ACTIVE $print)
+         -> output;
+    c[3] -> Print("UNKNOWN traffic from $dev", ACTIVE $print) -> Discard;
+    a[0] -> q;
+
+    input[0]
+//        -> ResetIPChecksum(L4 true)
+        -> Unstrip(14)
+        -> td;
+    input[1] -> a;
+}
+
+//Local traffic : either proxy, either we deliver
+router[2] 
+    -> ipc :: IPClassifier(udp &&  dst port $proxyport, icmp echo, -)
+    -> Switch($multicast)[0-1] => {
+        input
+        -> Discard; Idle -> output;
+        input[1] -> [0]output;
+    }
+ //   -> Print(BEFOREDUMP, -1) 
+-> dup :: Tee;
+    
+    Idle -> avgmc :: AverageCounterIMP()
+    -> clientio :: OutIO($dstif, $dstifip);
+
+ipc[1] -> ICMPPingResponder -> router;
+
+//Traffic from client, simply route
+clientio -> router;
+
+ipc[2] -> IPPrint("Bypass traffic", ACTIVE $print) -> Discard; // ToHost(click);
+
+//Traffic towards source
+router[0] -> avgclient :: AverageCounterIMP() -> IPPrint("Traffic to source", ACTIVE $print) -> a;
+
+//Traffic toward clients
+router[1] -> udpc :: IPClassifier(udp, -)
+        -> IPPrint("Unicast", ACTIVE $print) ->  avguc :: AverageCounterIMP;
+
+        udpc[1] -> IPPrint("non-udp") -> [1] clientio;
+
+//FromHost(click)
+
+Idle -> Print("Unexpected traffic from host") -> Discard;
+
+HTTPServer(PORT 8080);
+
+Script(TYPE ACTIVE,
+        set t $(now),
+        print " ",
+        print "$t-RESULT-MC-RATE "$(avgmc.link_rate),
+        print "$t-RESULT-UC-RATE "$(avguc.link_rate),
+        print "$t-RESULT-SOURCE-RATE "$(avgfc.link_rate),
+        print "$t-RESULT-CLIENT-RATE "$(avgclient.link_rate),
+        // print "$t-RESULT-PROXY-CPUSUM "$(add $(load)),
+        write avgmc.reset_now,
+        write avguc.reset_now,
+        write avgfc.reset_now,
+        write avgclient.reset_now,
+        wait 1s,
+        loop);
+
+DriverManager(
+    print "EVENT PROXY_READY",
+    wait,
+    print "RESULT-PROXY-DROPPED "$(add $(fdsource.hw_dropped) $(clientio/fd.hw_dropped)),
+    
+    print "RESULT-PROXY-TXDROPPED "$(add $(td.dropped) $(clientio/td.dropped)),
+    print "RESULT-PROXY-TX-DROPPED-TD "$(td.dropped),
+    print "RESULT-PROXY-TX-DROPPED-CLIENTIO "$(clientio/td.dropped)
+    )
+
+
